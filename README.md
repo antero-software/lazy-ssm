@@ -56,7 +56,7 @@ tunnels:
   - name: my-database
     local_port: 23306
     rds_endpoint: my-db.cluster-xxxxx.us-east-1.rds.amazonaws.com
-    rds_port: 3306ß
+    rds_port: 3306
     instance_id: i-xxxxx
     description: "My Database"
 ```
