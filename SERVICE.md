@@ -1,285 +1,110 @@
-# Service Mode Documentation
+# Service Mode
 
-Lazy SSM now supports running as a daemon service with remote control capabilities.
+lazy-ssm runs as a Homebrew service. `brew services` starts it when you log in and restarts it if it stops unexpectedly.
 
-## Service Commands
+- On macOS, `brew services` uses launchd. The agent file is `~/Library/LaunchAgents/sh.brew.lazy-ssm.plist`.
+- On Linux, `brew services` uses systemd. The commands are the same.
 
-### Start the Service
+You do not write a launchd plist or a systemd unit yourself. The Homebrew formula supplies the service definition.
 
-Start the tunnel manager as a background daemon:
-
-```bash
-lazy-ssm start
-```
-
-Run in foreground mode (useful for debugging):
+## Install and Start
 
 ```bash
-lazy-ssm start --daemon=false
+brew install antero-software/lazy-ssm/lazy-ssm
+mkdir -p ~/.lazy-ssm
+nano ~/.lazy-ssm/config.yaml        # see README.md for the config format
+brew services start lazy-ssm
 ```
 
-### Stop the Service
+The service runs in `$(brew --prefix)/var`, so it does not find a `./config.yaml` in your project folder. It always reads `~/.lazy-ssm/config.yaml`.
 
-Gracefully stop the running daemon:
+## Commands
+
+| Command | What it does |
+|---|---|
+| `brew services start lazy-ssm` | Start the service now and each time you log in |
+| `brew services stop lazy-ssm` | Stop the service. It does not start at login until you start it again |
+| `brew services restart lazy-ssm` | Stop and start the service. Use this after you change the config or upgrade |
+| `brew services list` | Show the state of all Homebrew services |
+| `lazy-ssm status` | Show the state of the lazy-ssm service only |
+| `lazy-ssm tail` | Show the last 25 log lines (`-n 50` for more) |
+| `lazy-ssm diagnose [tunnel]` | Run read-only AWS checks on every tunnel, or on one tunnel |
+| `lazy-ssm version` | Show the installed version |
+
+## Changing the Configuration
+
+lazy-ssm reads the config only when it starts. There is no hot reload. After you edit `~/.lazy-ssm/config.yaml`:
 
 ```bash
-lazy-ssm stop
+brew services restart lazy-ssm
 ```
 
-The stop command will:
-1. Try graceful shutdown via control socket
-2. Wait for active connections to finish (up to 10 seconds)
-3. Fall back to SIGTERM if needed
-4. Force kill (SIGKILL) if timeout is exceeded
+If the new config is not valid, the service stops with an error. Run `lazy-ssm tail` to see the validation error.
 
-### Restart the Service
-
-Restart the daemon (stop + start):
+## Update
 
 ```bash
-lazy-ssm restart
+brew update
+brew upgrade lazy-ssm
+brew services restart lazy-ssm
 ```
 
-This is equivalent to:
-```bash
-lazy-ssm stop && lazy-ssm start
-```
-
-### Reload Configuration
-
-Reload configuration without stopping the service:
+## Uninstall
 
 ```bash
-lazy-ssm reload
+brew services stop lazy-ssm
+brew uninstall lazy-ssm
+brew untap antero-software/lazy-ssm
 ```
 
-The reload command will:
-1. Load the new configuration file
-2. Stop all existing tunnels gracefully
-3. Create new tunnels based on the updated configuration
-4. Start the new tunnels
+This does not delete `~/.lazy-ssm/config.yaml`.
 
-This allows you to update tunnel configurations without downtime for the service itself.
+## Files
 
-### Check Status
+| File | Purpose |
+|---|---|
+| `~/.lazy-ssm/config.yaml` | Configuration |
+| `$(brew --prefix)/var/log/lazy-ssm.log` | Service log (stdout and stderr) |
 
-Check if the daemon is running and view tunnel status:
+The log path is `/opt/homebrew/var/log/lazy-ssm.log` on Apple Silicon Macs, `/usr/local/var/log/lazy-ssm.log` on Intel Macs and `/home/linuxbrew/.linuxbrew/var/log/lazy-ssm.log` on Linux.
+
+Other users on the same computer can read the service log. When a connection fails, diagnosis writes private IP addresses, security group IDs, VPC IDs and CIDR ranges to it. Treat the log as internal.
+
+## Running in the Foreground
+
+To debug, stop the service and run lazy-ssm in your terminal. Logs go to the terminal. `Ctrl+C` shuts it down cleanly.
 
 ```bash
-lazy-ssm status
+brew services stop lazy-ssm
+lazy-ssm                            # or: lazy-ssm --config /path/to/config.yaml
+brew services start lazy-ssm        # when you are done
 ```
 
-Output example:
-```
-Daemon is running with PID 12345
-Tunnels: 2
+Stop the service first. If you do not, the service holds the local ports and the foreground copy keeps retrying them.
 
-Active tunnels:
-  - db1 (Production Database)
-    Local port: 5432
-    RDS endpoint: prod-db.us-east-1.rds.amazonaws.com
-    Active connections: 0
-  - db2 (Staging Database)
-    Local port: 5433
-    RDS endpoint: staging-db.us-east-1.rds.amazonaws.com
-    Active connections: 1
-```
+## Moving from the Old Daemon Mode
 
-## How It Works
+Older versions ran as a daemon with `lazy-ssm start`. The `start`, `stop`, `restart` and `reload` commands, the `--daemon` flag, the PID file and the control socket are removed. If you used them:
 
-### Daemon Architecture
-
-The service uses a combination of:
-
-1. **PID File** (`/tmp/lazy-ssm.pid`): Tracks the daemon process ID
-2. **Unix Socket** (`/tmp/lazy-ssm.sock`): IPC for remote control commands
-3. **Command Handlers**: Registered handlers for reload, status, stop, ping
-
-### Process Control
-
-When you run `lazy-ssm start`, the application:
-1. Checks if a daemon is already running (via PID file)
-2. Forks a new background process
-3. Writes the PID to `/tmp/lazy-ssm.pid`
-4. Creates a Unix socket at `/tmp/lazy-ssm.sock`
-5. Starts listening for connections on configured ports
-
-### Remote Commands
-
-Remote commands (stop, reload, status) work by:
-1. Connecting to the Unix socket at `/tmp/lazy-ssm.sock`
-2. Sending the command as a string
-3. Receiving a JSON response with the result
-4. Displaying the result to the user
-
-### Configuration Reload
-
-The reload functionality:
-1. Receives reload command via Unix socket
-2. Loads new configuration from disk
-3. Cancels the context for all running tunnels
-4. Waits for all tunnels to shut down gracefully
-5. Creates new tunnel instances with updated configuration
-6. Starts the new tunnels with a fresh context
-
-This ensures zero downtime for the daemon process itself, while allowing tunnel reconfiguration.
-
-## Example Workflow
-
-### Initial Setup
-
-1. Create your configuration file:
-```bash
-cat > config.yaml <<EOF
-tunnels:
-  - name: db1
-    description: Production Database
-    local_port: 5432
-    rds_endpoint: prod-db.us-east-1.rds.amazonaws.com
-    rds_port: 5432
-    instance_pattern: bastion-*
-EOF
-```
-
-2. Start the service:
-```bash
-lazy-ssm start
-```
-
-3. Verify it's running:
-```bash
-lazy-ssm status
-```
-
-### Update Configuration
-
-1. Edit the configuration file:
-```bash
-vim config.yaml
-```
-
-2. Reload without downtime:
-```bash
-lazy-ssm reload
-```
-
-3. Verify new configuration:
-```bash
-lazy-ssm status
-```
-
-### Shutdown
-
-1. Stop the service:
-```bash
-lazy-ssm stop
-```
-
-## systemd Integration (Linux)
-
-You can integrate lazy-ssm with systemd:
-
-```ini
-[Unit]
-Description=Lazy SSM Tunnel Manager
-After=network.target
-
-[Service]
-Type=forking
-ExecStart=/usr/local/bin/lazy-ssm start --config /etc/lazy-ssm/config.yaml
-ExecStop=/usr/local/bin/lazy-ssm stop
-ExecReload=/usr/local/bin/lazy-ssm reload
-PIDFile=/tmp/lazy-ssm.pid
-Restart=on-failure
-RestartSec=5s
-
-[Install]
-WantedBy=multi-user.target
-```
-
-Then use standard systemd commands:
-```bash
-sudo systemctl start lazy-ssm
-sudo systemctl stop lazy-ssm
-sudo systemctl restart lazy-ssm
-sudo systemctl reload lazy-ssm
-sudo systemctl status lazy-ssm
-```
-
-## launchd Integration (macOS)
-
-Create a launch agent plist at `~/Library/LaunchAgents/com.antero.lazy-ssm.plist`:
-
-```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>Label</key>
-    <string>com.antero.lazy-ssm</string>
-    <key>ProgramArguments</key>
-    <array>
-        <string>/usr/local/bin/lazy-ssm</string>
-        <string>start</string>
-        <string>--config</string>
-        <string>/Users/yourusername/.lazy-ssm/config.yaml</string>
-    </array>
-    <key>RunAtLoad</key>
-    <true/>
-    <key>KeepAlive</key>
-    <true/>
-    <key>StandardOutPath</key>
-    <string>/tmp/lazy-ssm.log</string>
-    <key>StandardErrorPath</key>
-    <string>/tmp/lazy-ssm.error.log</string>
-</dict>
-</plist>
-```
-
-Load and manage:
-```bash
-launchctl load ~/Library/LaunchAgents/com.antero.lazy-ssm.plist
-launchctl start com.antero.lazy-ssm
-launchctl stop com.antero.lazy-ssm
-launchctl unload ~/Library/LaunchAgents/com.antero.lazy-ssm.plist
-```
+1. Stop the old daemon. Run `lazy-ssm stop` before you upgrade. If you already upgraded, find the old process with `pgrep -fl lazy-ssm` and stop it with `kill <PID>`.
+2. Remove the old files:
+   ```bash
+   rm -f /tmp/lazy-ssm.pid /tmp/lazy-ssm.sock /tmp/lazy-ssm.log
+   ```
+3. If you made your own launchd plist (for example `~/Library/LaunchAgents/com.antero.lazy-ssm.plist`) or systemd unit, unload and delete it.
+4. Start the Homebrew service: `brew services start lazy-ssm`
 
 ## Troubleshooting
 
-### Daemon won't start
+### Service does not start, or stops after a short time
 
-Check if it's already running:
 ```bash
-lazy-ssm status
+brew services list                  # check the state
+lazy-ssm tail                       # read the last log lines
+brew services stop lazy-ssm         # then run in the foreground to see errors directly
+lazy-ssm
 ```
 
-Check PID file:
-```bash
-cat /tmp/lazy-ssm.pid
-```
+### Port already in use
 
-Remove stale PID file:
-```bash
-rm /tmp/lazy-ssm.pid /tmp/lazy-ssm.sock
-```
-
-### Commands not working
-
-Ensure the daemon is running:
-```bash
-lazy-ssm status
-```
-
-Check socket permissions:
-```bash
-ls -la /tmp/lazy-ssm.sock
-```
-
-### Reload fails
-
-Check configuration syntax:
-```bash
-lazy-ssm start --daemon=false --config config.yaml
-```
-
-This will run in foreground and show any configuration errors.
+If another program uses a tunnel's `local_port`, lazy-ssm logs it, shows one pop-up on macOS and tries the port again every 30 seconds. Check for an old daemon or a second copy of lazy-ssm with `pgrep -fl lazy-ssm`.
